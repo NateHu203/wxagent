@@ -153,6 +153,32 @@ describe("OpenAICompatibleModel", () => {
     });
   });
 
+  it("sends provider-hosted tools next to the function tools, even when there are none", async () => {
+    const hosted = { type: "openrouter:web_search", parameters: { max_uses: 3 } };
+    const searching = new OpenAICompatibleModel({
+      baseUrl: "https://llm.test/v1",
+      model: "deepseek-chat",
+      hostedTools: [hosted],
+    });
+    const { fetchMock, requests } = scripted([
+      completion({ role: "assistant", content: "查到了。", annotations: [{ type: "url_citation" }] }),
+      completion({ role: "assistant", content: "你好。" }),
+    ]);
+    vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+    expect(await searching.reply(requestWith(vi.fn()))).toBe("查到了。");
+    expect(requests[0]?.body.tools).toEqual([
+      {
+        type: "function",
+        function: { name: "create_reminder", description: "创建提醒", parameters: TOOL.inputSchema },
+      },
+      hosted,
+    ]);
+
+    await searching.reply({ ...requestWith(vi.fn()), tools: [] });
+    expect(requests[1]?.body.tools).toEqual([hosted]);
+  });
+
   it("tells the model when its tool arguments are not JSON, and surfaces HTTP errors", async () => {
     const bad = { id: "c", type: "function", function: { name: "create_reminder", arguments: "{oops" } };
     const { fetchMock, requests } = scripted([

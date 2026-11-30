@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { ConfigError, createModel, loadConfig } from "../src/config";
+import { describe, expect, it, vi } from "vitest";
+import { ConfigError, createModel, loadConfig, OPENROUTER_WEB_SEARCH_TOOL } from "../src/config";
 import { ClaudeModel } from "../src/models/anthropic";
 import { OpenAICompatibleModel } from "../src/models/openai-compatible";
 
@@ -38,6 +38,39 @@ describe("loadConfig", () => {
     expect(createModel(config, env)).toBeInstanceOf(OpenAICompatibleModel);
     expect(loadConfig({ ...env, WXAGENT_MODEL: "openai/gpt-5" }).modelLabel).toBe(
       "openai/gpt-5 @ OpenRouter"
+    );
+  });
+
+  it("turns on OpenRouter's hosted web search when asked", async () => {
+    const env = { WXAGENT_PROVIDER: "openrouter", OPENROUTER_API_KEY: "test", WXAGENT_WEB_SEARCH: "1" };
+    const config = loadConfig(env);
+    expect(config.webSearch).toBe(true);
+    expect(config.modelLabel).toBe("anthropic/claude-opus-5.5 @ OpenRouter，联网搜索已开启");
+
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json({ choices: [{ message: { role: "assistant", content: "好" } }] }));
+    const request = { system: "s", history: [], message: "m", tools: [], runTool: vi.fn() };
+    await createModel(config, env).reply(request);
+    const sent = (): unknown => JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body));
+    expect(sent()).toMatchObject({ tools: [OPENROUTER_WEB_SEARCH_TOOL] });
+
+    const off = { ...env, WXAGENT_WEB_SEARCH: "false" };
+    expect(loadConfig(off).webSearch).toBe(false);
+    expect(loadConfig(off).modelLabel).toBe("anthropic/claude-opus-5.5 @ OpenRouter");
+    await createModel(loadConfig(off), off).reply(request);
+    expect(sent()).not.toHaveProperty("tools");
+    fetchMock.mockRestore();
+  });
+
+  it("refuses web search where it cannot provide it", () => {
+    expect(loadConfig({}).webSearch).toBe(false);
+    expect(() => loadConfig({ WXAGENT_WEB_SEARCH: "1" })).toThrow(/WXAGENT_PROVIDER=openrouter/);
+    expect(() =>
+      loadConfig({ WXAGENT_PROVIDER: "openai", WXAGENT_MODEL: "deepseek-chat", WXAGENT_WEB_SEARCH: "true" })
+    ).toThrow(ConfigError);
+    expect(() => loadConfig({ WXAGENT_PROVIDER: "openrouter", WXAGENT_WEB_SEARCH: "maybe" })).toThrow(
+      /WXAGENT_WEB_SEARCH/
     );
   });
 

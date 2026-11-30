@@ -23,6 +23,7 @@ const HELP = `wxagent - 住在你微信里的个人 AI 助理
   WXAGENT_TIMEZONE    你的时区，默认用本机时区，例如 Asia/Shanghai
   WXAGENT_ALLOW       只允许这些微信用户 id 使用，逗号分隔；默认不限制
   WXAGENT_HOME        数据目录，默认 ~/.wxagent
+  WXAGENT_WEB_SEARCH  设为 1 开启联网搜索（目前只支持 OpenRouter，按次另外计费）
 
   用 OpenRouter（默认模型 anthropic/claude-opus-5.5，可用 WXAGENT_MODEL 改）：
   WXAGENT_PROVIDER=openrouter  OPENROUTER_API_KEY=...

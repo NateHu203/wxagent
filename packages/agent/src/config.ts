@@ -15,6 +15,8 @@ export interface Config {
   provider: Provider;
   stateFile: string;
   timezone: string;
+  /** Let the model search the web. Only OpenRouter provides this today. */
+  webSearch: boolean;
 }
 
 export type Provider = "anthropic" | "openai" | "openrouter";
@@ -26,6 +28,16 @@ const OPENAI_BASE_URL = "https://api.openai.com/v1";
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 /** OpenRouter's id for the same model wxagent uses by default with Anthropic. */
 export const DEFAULT_OPENROUTER_MODEL = "anthropic/claude-opus-5.5";
+
+/**
+ * OpenRouter's server-side web search. The model decides when to search and
+ * OpenRouter runs it, billing each search to the same key. `max_uses` caps the
+ * searches in one reply.
+ */
+export const OPENROUTER_WEB_SEARCH_TOOL = {
+  type: "openrouter:web_search",
+  parameters: { max_uses: 3 },
+} as const;
 
 type Env = Record<string, string | undefined>;
 
@@ -45,9 +57,29 @@ export const loadEnvFiles = (env: Env = process.env): void => {
   }
 };
 
-const modelLabel = (provider: Provider, env: Env): string => {
+const ON = ["1", "true", "yes", "on"];
+const OFF = ["", "0", "false", "no", "off"];
+
+const webSearchFlag = (provider: Provider, env: Env): boolean => {
+  const value = (env.WXAGENT_WEB_SEARCH ?? "").trim().toLowerCase();
+  if (OFF.includes(value)) {
+    return false;
+  }
+  if (!ON.includes(value)) {
+    throw new ConfigError(`WXAGENT_WEB_SEARCH 只能是 1 或 0，现在是 "${env.WXAGENT_WEB_SEARCH}"。`);
+  }
+  if (provider !== "openrouter") {
+    throw new ConfigError(
+      "联网搜索（WXAGENT_WEB_SEARCH）目前只在 WXAGENT_PROVIDER=openrouter 时可用。"
+    );
+  }
+  return true;
+};
+
+const modelLabel = (provider: Provider, env: Env, webSearch: boolean): string => {
   if (provider === "openrouter") {
-    return `${env.WXAGENT_MODEL || DEFAULT_OPENROUTER_MODEL} @ OpenRouter`;
+    const search = webSearch ? "，联网搜索已开启" : "";
+    return `${env.WXAGENT_MODEL || DEFAULT_OPENROUTER_MODEL} @ OpenRouter${search}`;
   }
   if (provider === "openai") {
     return `${env.WXAGENT_MODEL} @ ${env.OPENAI_BASE_URL || OPENAI_BASE_URL}`;
@@ -72,13 +104,15 @@ export const loadConfig = (env: Env = process.env): Config => {
   } catch {
     throw new ConfigError(`WXAGENT_TIMEZONE "${timezone}" 不是有效的时区名（例如 Asia/Shanghai）。`);
   }
+  const webSearch = webSearchFlag(provider, env);
   return {
     home,
     stateFile: join(home, "wechat.json"),
     dbFile: join(home, "wxagent.db"),
     provider,
-    modelLabel: modelLabel(provider, env),
+    modelLabel: modelLabel(provider, env, webSearch),
     timezone,
+    webSearch,
     allow: (env.WXAGENT_ALLOW ?? "")
       .split(",")
       .map((id) => id.trim())
@@ -92,6 +126,7 @@ export const createModel = (config: Config, env: Env = process.env): Model => {
       baseUrl: OPENROUTER_BASE_URL,
       apiKey: env.OPENROUTER_API_KEY,
       model: env.WXAGENT_MODEL || DEFAULT_OPENROUTER_MODEL,
+      hostedTools: config.webSearch ? [OPENROUTER_WEB_SEARCH_TOOL] : [],
     });
   }
   if (config.provider === "openai") {

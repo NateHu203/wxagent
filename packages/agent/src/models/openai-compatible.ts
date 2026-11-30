@@ -4,6 +4,12 @@ export interface OpenAICompatibleOptions {
   apiKey?: string;
   /** e.g. `https://api.deepseek.com/v1` or `http://localhost:11434/v1`. */
   baseUrl: string;
+  /**
+   * Tools the provider runs on its own servers, sent as-is next to the function
+   * tools: for example OpenRouter's `{ type: "openrouter:web_search" }`. The
+   * provider handles their calls, so they never reach `runTool`.
+   */
+  hostedTools?: readonly unknown[];
   model: string;
   /** Per-request timeout. Default 120 s. */
   timeoutMs?: number;
@@ -46,10 +52,13 @@ export class OpenAICompatibleModel implements Model {
       ...request.history.map((turn) => ({ role: turn.role, content: turn.text })),
       { role: "user", content: request.message },
     ];
-    const tools = request.tools.map((tool) => ({
-      type: "function",
-      function: { name: tool.name, description: tool.description, parameters: tool.inputSchema },
-    }));
+    const tools: unknown[] = [
+      ...request.tools.map((tool) => ({
+        type: "function",
+        function: { name: tool.name, description: tool.description, parameters: tool.inputSchema },
+      })),
+      ...(this.options.hostedTools ?? []),
+    ];
 
     for (let call = 0; call < MAX_MODEL_CALLS; call++) {
       const message = await this.complete(messages, tools);

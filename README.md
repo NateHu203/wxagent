@@ -21,6 +21,7 @@ A personal AI assistant that lives in your WeChat, plus the bot SDK underneath i
 - 「每个工作日早上8点提醒我吃药」
 - 「我有哪些提醒？」「把交作业那个取消」
 - 其他任何问题，它会像普通聊天助手一样回答，并记得最近的对话
+- 开启联网搜索后，还能查最新的信息：「哈佛现任校长是谁？」
 
 到点后它会主动给你发一条 `⏰ 交作业`。
 
@@ -59,6 +60,7 @@ wxagent --help
 | `WXAGENT_TIMEZONE` | 你的时区，决定「明天下午3点」按哪里的时间算 | 本机时区 |
 | `WXAGENT_ALLOW` | 只允许这些微信用户 id 使用，逗号分隔 | 不限制 |
 | `WXAGENT_HOME` | 数据目录（登录信息、提醒、聊天记录） | `~/.wxagent` |
+| `WXAGENT_WEB_SEARCH` | 设为 `1` 开启联网搜索，见下面的「联网搜索」 | 关闭 |
 
 ### 换模型
 
@@ -81,6 +83,20 @@ WXAGENT_MODEL=deepseek-chat
 ```
 
 提醒功能依赖模型调用工具，所以要选支持 function calling 的模型。
+
+### 联网搜索
+
+默认情况下，助理只知道模型训练时学到的东西。用 OpenRouter 时可以让它上网查：
+
+```bash
+WXAGENT_PROVIDER=openrouter
+OPENROUTER_API_KEY=sk-or-...
+WXAGENT_WEB_SEARCH=1
+```
+
+- 模型自己判断什么时候需要搜（新闻、价格、具体的公司或人物等），闲聊和设提醒不会触发搜索。
+- 搜索由 OpenRouter 在服务端完成（[文档](https://openrouter.ai/docs/guides/features/server-tools/web-search)），**每次搜索另外计费**，从同一个 key 扣；一条回复最多搜 3 次。用户的问题会因此发给 OpenRouter 选用的搜索服务。
+- 这是 OpenRouter 的 beta 功能，接口可能变化。用 Claude 官方接口或其他 OpenAI 兼容服务时暂不支持，设置了会在启动时提示。
 
 ## 用 SDK 写自己的机器人
 
