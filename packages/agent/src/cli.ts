@@ -85,7 +85,7 @@ const start = async (config: Config): Promise<void> => {
     store,
     logger: consoleLogger,
     timezone: config.timezone,
-    deliver: (userId, text) => agent.deliver(userId, text),
+    deliver: (userId, text) => agent.push(userId, text),
   });
 
   let stopping = false;
