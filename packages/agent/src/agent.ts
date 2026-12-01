@@ -1,6 +1,6 @@
 import type { InboundMessage, Logger } from "@wxagent/sdk";
 import type { Model } from "./model";
-import type { Store } from "./store";
+import type { ChatTurn, Store } from "./store";
 import { formatFriendly, formatLocal } from "./time";
 import type { Tool, ToolContext } from "./tools";
 
@@ -19,6 +19,7 @@ export const DEFAULT_SYSTEM_PROMPT = `你是用户在微信里的个人助理，
 
 历史对话：
 - 你看到的历史对话只保留了双方说的话，你当时调用工具和搜索的过程不会显示出来。历史里你说查过的、设好的，当时确实做过，不要因为看不到过程就否认、道歉或重做一遍。
+- 历史里以 ⏰ 开头的消息，是提醒到点时你主动发给用户的。已经发过的提醒不会再出现在提醒列表里，这不代表它没设成功。
 
 提醒：
 - 用户要设置、查看或取消提醒时，用对应的工具，不要假装已经完成。
@@ -55,6 +56,23 @@ export interface AgentOptions {
   timezone: string;
   tools?: Tool[];
 }
+
+/**
+ * Some providers reject two turns in a row from the same side. Pushed
+ * reminders and failed turns can produce them, so join such runs into one.
+ */
+const mergeTurns = (turns: ChatTurn[]): ChatTurn[] => {
+  const merged: ChatTurn[] = [];
+  for (const turn of turns) {
+    const last = merged.at(-1);
+    if (last?.role === turn.role) {
+      merged[merged.length - 1] = { role: turn.role, text: `${last.text}\n\n${turn.text}` };
+    } else {
+      merged.push(turn);
+    }
+  }
+  return merged;
+};
 
 /** Split on line breaks where possible so chunks do not cut a sentence. */
 export const splitMessage = (text: string, limit = MAX_MESSAGE_CHARS): string[] => {
@@ -94,24 +112,46 @@ export class Agent {
     await Promise.all(this.queues.values());
   }
 
-  /** Send text to a user, split into several messages when it is long. */
+  /** Send text to a user, split into several messages when it is long. Not recorded. */
   async deliver(userId: string, text: string): Promise<void> {
     for (const chunk of splitMessage(text)) {
       await this.options.bot.sendText(userId, chunk);
     }
   }
 
-  // One conversation at a time per user, so replies never interleave; other
-  // users are not blocked while a model call is in flight.
+  /**
+   * Send a message the user did not just ask for, such as a due reminder, and
+   * record it in their history so the model knows it was sent. Waits for a
+   * reply in progress, so the two never interleave. Rejects, recording
+   * nothing, when the send fails.
+   */
+  async push(userId: string, text: string): Promise<void> {
+    await this.serial(userId, async () => {
+      await this.deliver(userId, text);
+      this.options.store.appendTurn(userId, { role: "assistant", text });
+    });
+  }
+
   private enqueue(message: InboundMessage): void {
-    const previous = this.queues.get(message.from) ?? Promise.resolve();
-    const next = previous.then(() => this.handle(message));
-    this.queues.set(message.from, next);
+    void this.serial(message.from, () => this.handle(message));
+  }
+
+  // One task at a time per user, so replies never interleave; other users are
+  // not blocked while a model call is in flight.
+  private serial<T>(userId: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.queues.get(userId) ?? Promise.resolve();
+    const result = previous.then(task);
+    const next = result.then(
+      () => undefined,
+      () => undefined
+    );
+    this.queues.set(userId, next);
     void next.finally(() => {
-      if (this.queues.get(message.from) === next) {
-        this.queues.delete(message.from);
+      if (this.queues.get(userId) === next) {
+        this.queues.delete(userId);
       }
     });
+    return result;
   }
 
   private async handle(message: InboundMessage): Promise<void> {
@@ -135,16 +175,29 @@ export class Agent {
       return;
     }
 
+    let recorded = false;
     try {
       await this.flushOutbox(userId);
       await bot.setTyping(userId, true);
       const reply = await this.respond(userId, message.text);
       store.appendTurn(userId, { role: "user", text: message.text });
       store.appendTurn(userId, { role: "assistant", text: reply });
+      recorded = true;
       await this.deliver(userId, reply);
     } catch (error) {
       logger.error(`failed to answer ${userId}`, error);
-      await this.deliver(userId, FAILURE_REPLY).catch(() => undefined);
+      // Keep the unanswered message, so a retry like "再试一次" makes sense to the model.
+      if (!recorded) {
+        store.appendTurn(userId, { role: "user", text: message.text });
+      }
+      try {
+        await this.deliver(userId, FAILURE_REPLY);
+        if (!recorded) {
+          store.appendTurn(userId, { role: "assistant", text: FAILURE_REPLY });
+        }
+      } catch {
+        // The user is unreachable right now; nothing more to do.
+      }
     } finally {
       await bot.setTyping(userId, false);
     }
@@ -156,7 +209,7 @@ export class Agent {
     const context: ToolContext = { userId, now, timezone };
     return await model.reply({
       system: systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
-      history: store.history(userId, historyLimit),
+      history: mergeTurns(store.history(userId, historyLimit)),
       message: `[当前时间 ${formatLocal(now, timezone)}，时区 ${timezone}]\n${text}`,
       tools: [...this.tools.values()].map(({ name, description, inputSchema }) => ({
         name,
@@ -190,7 +243,10 @@ export class Agent {
     const now = this.options.now?.() ?? new Date();
     for (const item of store.outbox(userId)) {
       const sentAt = formatFriendly(item.createdAt, now, this.options.timezone);
-      await this.deliver(userId, `${item.text}\n（${sentAt} 没能送达，现在补发）`);
+      const text = `${item.text}\n（${sentAt} 没能送达，现在补发）`;
+      // Already inside this user's queue, so deliver directly instead of push().
+      await this.deliver(userId, text);
+      store.appendTurn(userId, { role: "assistant", text });
       store.removeFromOutbox(item.id);
     }
   }

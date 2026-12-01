@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Agent, splitMessage } from "../src/agent";
 import { Store } from "../src/store";
 import { reminderTools } from "../src/tools";
@@ -77,24 +77,89 @@ describe("Agent", () => {
     expect(results[2]).toMatch(/^错误：工具参数/);
   });
 
-  it("tells the user when the model call fails, and does not record the turn", async () => {
-    const bot = new FakeMessenger([inbound("你好")]);
+  it("tells the user when the model call fails, and records both sides so the next turn has context", async () => {
+    const bot = new FakeMessenger([inbound("你好"), inbound("再试一次")]);
+    let calls = 0;
     const model = new FakeModel(() => {
-      throw new Error("401 invalid x-api-key");
+      if (calls++ === 0) {
+        throw new Error("401 invalid x-api-key");
+      }
+      return "好了";
     });
     await agentFor(bot, model).run();
-    expect(bot.sent.map((m) => m.text)).toEqual(["出错了，稍后再试一次。"]);
-    expect(store.history(USER, 10)).toEqual([]);
+    expect(bot.sent.map((m) => m.text)).toEqual(["出错了，稍后再试一次。", "好了"]);
+    expect(model.requests[1]?.history).toEqual([
+      { role: "user", text: "你好" },
+      { role: "assistant", text: "出错了，稍后再试一次。" },
+    ]);
     expect(bot.typing.at(-1)).toBe(false);
   });
 
-  it("delivers queued reminders first when the user writes again", async () => {
+  it("delivers queued reminders first when the user writes again, and records them", async () => {
     store.addToOutbox(USER, "⏰ 交作业");
     const bot = new FakeMessenger([inbound("在吗")]);
     await agentFor(bot, new FakeModel(() => "在的")).run();
     expect(bot.sent[0]?.text).toMatch(/^⏰ 交作业\n（.*没能送达，现在补发）$/);
     expect(bot.sent[1]?.text).toBe("在的");
     expect(store.outbox(USER)).toEqual([]);
+    const history = store.history(USER, 10);
+    expect(history.map((turn) => turn.role)).toEqual(["assistant", "user", "assistant"]);
+    expect(history[0]?.text).toBe(bot.sent[0]?.text);
+  });
+
+  it("records the reminders it pushes, so the model knows what it sent", async () => {
+    store.appendTurn(USER, { role: "user", text: "下午3点提醒我交作业" });
+    store.appendTurn(USER, { role: "assistant", text: "好的，下午3点提醒你。" });
+    const bot = new FakeMessenger([inbound("刚才提醒我什么了？")]);
+    const model = new FakeModel(() => "提醒你交作业。");
+    const agent = agentFor(bot, model);
+
+    await agent.push(USER, "⏰ 交作业");
+    await agent.run();
+
+    expect(bot.sent.map((m) => m.text)).toEqual(["⏰ 交作业", "提醒你交作业。"]);
+    expect(store.history(USER, 10).map((turn) => turn.text)).toEqual([
+      "下午3点提醒我交作业",
+      "好的，下午3点提醒你。",
+      "⏰ 交作业",
+      "刚才提醒我什么了？",
+      "提醒你交作业。",
+    ]);
+    // Two bot messages in a row reach the model as one turn: some providers
+    // reject consecutive turns from the same side.
+    expect(model.requests[0]?.history).toEqual([
+      { role: "user", text: "下午3点提醒我交作业" },
+      { role: "assistant", text: "好的，下午3点提醒你。\n\n⏰ 交作业" },
+    ]);
+  });
+
+  it("does not record a push that WeChat refused", async () => {
+    const bot = new FakeMessenger();
+    bot.failSends = true;
+    await expect(agentFor(bot, new FakeModel(() => "")).push(USER, "⏰ 交作业")).rejects.toThrow();
+    expect(store.history(USER, 10)).toEqual([]);
+  });
+
+  it("waits for a reply in progress before pushing, so messages and history stay in order", async () => {
+    let release = (): void => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const bot = new FakeMessenger([inbound("你好")]);
+    const model = new FakeModel(async () => {
+      await gate;
+      return "你好呀";
+    });
+    const agent = agentFor(bot, model);
+
+    const running = agent.run();
+    await vi.waitFor(() => expect(model.requests).toHaveLength(1));
+    const pushed = agent.push(USER, "⏰ 交作业");
+    release();
+    await Promise.all([running, pushed]);
+
+    expect(bot.sent.map((m) => m.text)).toEqual(["你好呀", "⏰ 交作业"]);
+    expect(store.history(USER, 10).map((turn) => turn.text)).toEqual(["你好", "你好呀", "⏰ 交作业"]);
   });
 
   it("handles a replayed message only once", async () => {
